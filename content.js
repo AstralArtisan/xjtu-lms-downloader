@@ -46,6 +46,20 @@
     document.head.appendChild(st);
   }
 
+  // ===== 跨沙箱拿页面 window =====
+  // Tampermonkey 在 @grant 了任意 GM_* API 时会把脚本放进沙箱，沙箱里的
+  // `window` 是个 wrapper，拿不到页面挂在 window 上的库（如 angular）。
+  // unsafeWindow 才是真正的页面 window。Chrome 扩展（content script）没有
+  // unsafeWindow，但扩展环境也是 isolated world 同样拿不到页面 angular —
+  // 解决：注入一个 <script> 到页面执行环境（page context）来读，再通过
+  // dataset 把结果回传给 isolated world。
+  // 简化：只在 Tampermonkey 沙箱场景下需要 unsafeWindow；Chrome 扩展场景
+  // 用 wrappedJSObject 风格 fallback（FF）或注入 <script>（Chrome）。
+  // 但目前 README 已经明确扩展版不支持 lesson 回放，附件流程在扩展版需要
+  // 同样的 page-context 注入。MVP 先用 unsafeWindow 修 Tampermonkey 这条
+  // 主路径；扩展版的 page-context 注入留 v0.3.2。
+  const pageWindow = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
+
   // ===== 路由检测（仅用于 lesson 流程）=====
   function detectPage() {
     const path = location.pathname;
@@ -142,17 +156,24 @@
   function injectAttachments() {
     const rows = document.querySelectorAll('.attachment-body .attachment-row');
     if (rows.length === 0) return 0;
-    let injected = 0;
+    let injected = 0, sawAngular = false;
     for (const row of rows) {
       if (row.querySelector(`[${ATT_ATTR}]`)) continue;
       let upload;
-      try { upload = window.angular?.element?.(row)?.scope?.()?.upload; }
-      catch { continue; }
+      try {
+        const ng = pageWindow.angular;
+        if (ng) sawAngular = true;
+        upload = ng?.element?.(row)?.scope?.()?.upload;
+      } catch { continue; }
       if (!upload?.id || !upload?.name) continue;
       row.appendChild(makeAttachmentAnchor(upload.id, upload.name));
       injected++;
     }
-    if (injected > 0) console.log(TAG, `附件注入 ${injected} 个（DOM 内总 .attachment-row=${rows.length}）`);
+    if (injected > 0) {
+      console.log(TAG, `附件注入 ${injected} 个（DOM 内总 .attachment-row=${rows.length}）`);
+    } else if (rows.length > 0 && !sawAngular) {
+      console.warn(TAG, '检测到 .attachment-row 但拿不到 angular —— 可能 Tampermonkey 沙箱阻断了 pageWindow 访问');
+    }
     return injected;
   }
 

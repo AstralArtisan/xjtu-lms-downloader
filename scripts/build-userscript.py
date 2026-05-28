@@ -35,6 +35,7 @@ META_TEMPLATE = """// ==UserScript==
 // @icon         https://lms.xjtu.edu.cn/favicon.ico
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
 // @connect      rms-v5.xjtu.edu.cn
 // @connect      review-class.xjtu.edu.cn
 // @license      MIT
