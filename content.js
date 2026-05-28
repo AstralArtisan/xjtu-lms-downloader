@@ -39,9 +39,22 @@
     return [...document.querySelectorAll('.attachment-body .attachment-row')];
   }
 
+  // 内联 SVG：跨浏览器渲染一致，避免 Unicode ⬇ 在不同字体回退下大小不一
+  const ICON_DOWNLOAD = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="18" height="18" fill="currentColor" aria-hidden="true" style="vertical-align:middle;display:inline-block;"><path d="M8 1a1 1 0 0 1 1 1v7.586l2.293-2.293a1 1 0 1 1 1.414 1.414l-4 4a1 1 0 0 1-1.414 0l-4-4a1 1 0 1 1 1.414-1.414L7 9.586V2a1 1 0 0 1 1-1zm-5 12h10a1 1 0 1 1 0 2H3a1 1 0 1 1 0-2z"/></svg>';
+  const ICON_LOADING = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="18" height="18" fill="currentColor" aria-hidden="true" style="vertical-align:middle;display:inline-block;animation:xjtu-dl-spin 1s linear infinite;"><path d="M8 2a6 6 0 0 1 6 6 1 1 0 1 1-2 0 4 4 0 0 0-4-4 1 1 0 0 1 0-2z"/></svg>';
+  const ICON_FAIL = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="18" height="18" fill="currentColor" aria-hidden="true" style="vertical-align:middle;display:inline-block;"><path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM7 4h2v5H7V4zm0 7h2v2H7v-2z"/></svg>';
+
+  // 注入一次旋转动画 keyframes
+  if (!document.getElementById('xjtu-dl-style')) {
+    const st = document.createElement('style');
+    st.id = 'xjtu-dl-style';
+    st.textContent = '@keyframes xjtu-dl-spin { to { transform: rotate(360deg); } }';
+    document.head.appendChild(st);
+  }
+
   function makeDownloadAnchor(ref) {
     const a = document.createElement('a');
-    a.textContent = '⬇';
+    a.innerHTML = ICON_DOWNLOAD;
     a.href = '#';
     a.setAttribute(DL_ATTR, '1');
     a.setAttribute('title', `下载 ${ref.upload?.name || ''}`);
@@ -49,16 +62,16 @@
       'color: #2c84e6',
       'cursor: pointer',
       'margin-left: 16px',
-      'font-size: 16px',
       'text-decoration: none',
       'user-select: none',
       'display: inline-block',
+      'line-height: 1',
+      'vertical-align: middle',
     ].join(';');
     a.addEventListener('click', async (e) => {
       e.preventDefault();
       e.stopPropagation();
-      const originalText = a.textContent;
-      a.textContent = '⏳';
+      a.innerHTML = ICON_LOADING;
       try {
         const resp = await fetch(`/api/uploads/${ref.upload_id}/url`, { credentials: 'include' });
         if (!resp.ok) throw new Error(`uploads/${ref.upload_id}/url ${resp.status}`);
@@ -71,10 +84,10 @@
         document.body.appendChild(link);
         link.click();
         link.remove();
-        a.textContent = originalText;
+        a.innerHTML = ICON_DOWNLOAD;
       } catch (err) {
         console.warn(TAG, '下载失败', ref.upload_id, err);
-        a.textContent = '⚠';
+        a.innerHTML = ICON_FAIL;
         a.setAttribute('title', `下载失败：${err.message}`);
       }
     });
