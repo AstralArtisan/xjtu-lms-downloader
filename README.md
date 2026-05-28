@@ -13,7 +13,12 @@
 
 ### 课件附件下载
 
-走到任意课件详情页（`课程 → 课件 → 打开某节课件`），每个附件最右侧会出现一个蓝色小箭头 **⬇**，点一下就开始下载，文件名保留原样。
+无论你在以下哪种页面，每个附件最右侧都会出现一个蓝色小箭头 **⬇**，点一下就开始下载，文件名保留原样：
+
+- 课件详情页 `/learning-activity#/{aid}`
+- 章节页跳转的全屏课件页 `/learning-activity/full-screen#/{aid}` ← **v0.3 新增**
+- 课件总览页 `/courseware#/`（点开"查看文件"折叠就能看到 ⬇）← **v0.3 新增**
+- 章节页 `/content#/`（同上） ← **v0.3 新增**
 
 **对比**：原来老师没开启下载时是这样（没有任何下载按钮）：
 
@@ -188,6 +193,7 @@ xjtu-lms-downloader/
 
 ## 版本历史
 
+- **v0.3.0** — 附件下载重构为 DOM-driven：扫所有 `.attachment-body .attachment-row`、从 AngularJS scope 直读 `upload.id`，自动覆盖课件总览页 / 章节页 / `/full-screen` 全屏页等所有有附件的页面。修复"从章节页打开的课件没有 ⬇"的核心场景。代码简化（删除 `fetchReferences` / `currentActivityId` / `OBSERVE_TIMEOUT_MS`）。
 - **v0.2.0** — 新增课程回放下载（lesson 类型）：iframe 上方下载条 + lesson 列表页每行 ⬇；两路（INSTRUCTOR / ENCODER）自由选择；README 加 ffmpeg 合成示例。Chrome 扩展版回放降级。
 - **v0.1.2** — ⬇ 图标换成内联 SVG（修 Edge 字符过小的字体回退问题），加载状态自带旋转动画。
 - **v0.1.1** — 修 SPA pushState 不触发 hashchange 导致从课件列表切换到详情页时按钮不出现的问题。

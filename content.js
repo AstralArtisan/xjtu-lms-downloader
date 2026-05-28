@@ -6,6 +6,13 @@
 //   * 单 lesson 详情页：iframe 上方注入两路下载按钮（老师路 / 电脑路）
 //   * Lesson 列表页 /course/{cid}/lesson#/：每行末注入 ⬇，点击展开两路选择气泡
 //
+// v0.3 起附件下载改为 DOM-driven —— 不再依赖路由，扫所有 .attachment-body .attachment-row
+// 并通过 AngularJS scope 读 upload.id。自动覆盖：
+//   * /learning-activity#/{aid}              单课件详情
+//   * /learning-activity/full-screen#/{aid}  章节页跳转的全屏视图
+//   * /courseware#/                          课件总览页（"查看文件"折叠展开）
+//   * /content#/                             章节页（同样有"查看文件"）
+//
 // 此文件是单一来源（single source of truth）：
 //   * 作为 Manifest V3 扩展的 content script 加载（见 manifest.json）
 //   * 由 scripts/build-userscript.py 拼上 Tampermonkey 头后输出到
@@ -15,13 +22,15 @@
 
 (() => {
   const TAG = '[XJTU LMS Downloader]';
-  const DL_ATTR = 'data-xjtu-dl';
-  const BAR_ATTR = 'data-xjtu-dl-bar';
-  const LIST_BTN_FLAG = 'xjtuLessonBtn';
-  const ROUTE_ACTIVITY = /^\/course\/(\d+)\/learning-activity\/?$/;
+  const ATT_ATTR = 'data-xjtu-att';        // 附件按钮专用 marker（v0.3）
+  const DL_ATTR = 'data-xjtu-dl';          // lesson 按钮 / popup marker
+  const BAR_ATTR = 'data-xjtu-dl-bar';     // lesson 下载条 marker
+  const LIST_BTN_FLAG = 'xjtuLessonBtn';   // lesson 列表行 dataset flag
+  const ROUTE_ACTIVITY = /^\/course\/(\d+)\/learning-activity(?:\/full-screen)?\/?$/;
   const ROUTE_LESSON_LIST = /^\/course\/(\d+)\/lesson\/?$/;
   const HASH_RE = /^#\/(\d+)/;
-  const OBSERVE_TIMEOUT_MS = 8000;
+  const ATTACHMENT_SCAN_THROTTLE_MS = 200;
+  const LESSON_OBSERVE_TIMEOUT_MS = 8000;
   const IFRAME_WAIT_MS = 6000;
 
   // ===== SVG 图标（跨浏览器渲染一致，避免 Unicode 字符的字体回退问题）=====
@@ -37,7 +46,7 @@
     document.head.appendChild(st);
   }
 
-  // ===== 路由检测 =====
+  // ===== 路由检测（仅用于 lesson 流程）=====
   function detectPage() {
     const path = location.pathname;
     let m;
@@ -52,16 +61,18 @@
     return { kind: 'none' };
   }
 
-  // ===== 状态 =====
+  // ===== 状态（仅 lesson 流程使用）=====
   let currentSig = null;
-  let activeObserver = null;
-  let activeTimeout = null;
+  let lessonObserver = null;
+  let lessonTimeout = null;
 
-  function disconnectObserver() {
-    if (activeObserver) { activeObserver.disconnect(); activeObserver = null; }
-    if (activeTimeout) { clearTimeout(activeTimeout); activeTimeout = null; }
+  function disconnectLessonObserver() {
+    if (lessonObserver) { lessonObserver.disconnect(); lessonObserver = null; }
+    if (lessonTimeout) { clearTimeout(lessonTimeout); lessonTimeout = null; }
   }
-  function clearInjections() {
+  function clearLessonInjections() {
+    // 只清 lesson 相关的 UI（DL_ATTR + BAR_ATTR + LIST_BTN_FLAG）；
+    // 附件按钮（ATT_ATTR）由 attachment observer 管理，不动。
     document.querySelectorAll(`[${DL_ATTR}],[${BAR_ATTR}]`).forEach((el) => el.remove());
     document.querySelectorAll(`[data-${LIST_BTN_FLAG}]`).forEach((el) => { delete el.dataset[LIST_BTN_FLAG]; });
   }
@@ -86,12 +97,6 @@
     if (!r.ok) throw new Error(`activity ${r.status}`);
     return r.json();
   }
-  async function fetchUploadReferences(activityId) {
-    const r = await fetch(`/api/activities/${activityId}/upload_references`, { credentials: 'include' });
-    if (!r.ok) throw new Error(`upload_references ${r.status}`);
-    const d = await r.json();
-    return Array.isArray(d?.references) ? d.references : [];
-  }
   async function fetchCourseActivities(courseId) {
     const r = await fetch(`/api/courses/${courseId}/activities?sub_course_id=0`, { credentials: 'include' });
     if (!r.ok) throw new Error(`activities ${r.status}`);
@@ -103,71 +108,75 @@
     return (await r.json()).url;
   }
 
-  // ===== Material 附件流程（v0.1.x）=====
-  function findAttachmentRows() {
-    return [...document.querySelectorAll('.attachment-body .attachment-row')];
-  }
-  function makeAttachmentAnchor(ref) {
+  // ===== 附件按钮渲染（v0.1 起的样式，标记切到 ATT_ATTR）=====
+  function makeAttachmentAnchor(uploadId, uploadName) {
     const a = document.createElement('a');
     a.innerHTML = ICON_DOWNLOAD;
     a.href = '#';
-    a.setAttribute(DL_ATTR, '1');
-    a.setAttribute('title', `下载 ${ref.upload?.name || ''}`);
+    a.setAttribute(ATT_ATTR, '1');
+    a.setAttribute('title', `下载 ${uploadName || ''}`);
     a.style.cssText = 'color:#2c84e6;cursor:pointer;margin-left:16px;text-decoration:none;user-select:none;display:inline-block;line-height:1;vertical-align:middle';
     a.addEventListener('click', async (e) => {
       e.preventDefault();
       e.stopPropagation();
       a.innerHTML = ICON_LOADING;
       try {
-        const resp = await fetch(`/api/uploads/${ref.upload_id}/url`, { credentials: 'include' });
-        if (!resp.ok) throw new Error(`uploads/${ref.upload_id}/url ${resp.status}`);
+        const resp = await fetch(`/api/uploads/${uploadId}/url`, { credentials: 'include' });
+        if (!resp.ok) throw new Error(`uploads/${uploadId}/url ${resp.status}`);
         const data = await resp.json();
         if (!data?.url) throw new Error('empty url');
-        triggerDownload(data.url, ref.upload?.name || '');
+        triggerDownload(data.url, uploadName || '');
         a.innerHTML = ICON_DOWNLOAD;
       } catch (err) {
-        console.warn(TAG, '下载失败', ref.upload_id, err);
+        console.warn(TAG, '下载失败', uploadId, err);
         a.innerHTML = ICON_FAIL;
         a.setAttribute('title', `下载失败：${err.message}`);
       }
     });
     return a;
   }
-  function injectAttachmentButtons(refs) {
-    const rows = findAttachmentRows();
-    if (rows.length !== refs.length) return 0;
-    let n = 0;
-    for (let i = 0; i < refs.length; i++) {
-      const row = rows[i], ref = refs[i];
-      if (!ref.upload_id) continue;
-      if (row.querySelector(`[${DL_ATTR}]`)) { n++; continue; }
-      row.appendChild(makeAttachmentAnchor(ref));
-      n++;
+
+  // ===== 附件流程（v0.3 DOM-driven）=====
+  // 扫所有 .attachment-body .attachment-row，从 AngularJS scope 拿 upload.id 注入按钮。
+  // 不依赖路由，自动覆盖详情页 / 全屏页 / 课件总览 / 章节页。
+  function injectAttachments() {
+    const rows = document.querySelectorAll('.attachment-body .attachment-row');
+    if (rows.length === 0) return 0;
+    let injected = 0;
+    for (const row of rows) {
+      if (row.querySelector(`[${ATT_ATTR}]`)) continue;
+      let upload;
+      try { upload = window.angular?.element?.(row)?.scope?.()?.upload; }
+      catch { continue; }
+      if (!upload?.id || !upload?.name) continue;
+      row.appendChild(makeAttachmentAnchor(upload.id, upload.name));
+      injected++;
     }
-    return n;
-  }
-  async function processMaterialActivity(activityId) {
-    let refs;
-    try { refs = await fetchUploadReferences(activityId); }
-    catch (err) { console.warn(TAG, 'fetchReferences 失败', err); return; }
-    if (refs.length === 0) return;
-    console.log(TAG, `activity ${activityId} 共 ${refs.length} 个附件`);
-    const tryIt = () => {
-      const n = injectAttachmentButtons(refs);
-      if (n === refs.length) { disconnectObserver(); console.log(TAG, `已注入 ${n} 个附件按钮`); return true; }
-      return false;
-    };
-    if (tryIt()) return;
-    activeObserver = new MutationObserver(() => tryIt());
-    activeObserver.observe(document.body, { childList: true, subtree: true });
-    activeTimeout = setTimeout(() => {
-      const n = injectAttachmentButtons(refs);
-      console.warn(TAG, `${OBSERVE_TIMEOUT_MS}ms 超时，注入 ${n}/${refs.length}`);
-      disconnectObserver();
-    }, OBSERVE_TIMEOUT_MS);
+    if (injected > 0) console.log(TAG, `附件注入 ${injected} 个（DOM 内总 .attachment-row=${rows.length}）`);
+    return injected;
   }
 
-  // ===== Lesson 回放流程（v0.2 新增）=====
+  // 长期 MutationObserver + throttle：DOM 任何变化都触发扫描，但 200ms 内只跑一次
+  let attachmentScanScheduled = false;
+  function scheduleAttachmentScan() {
+    if (attachmentScanScheduled) return;
+    attachmentScanScheduled = true;
+    setTimeout(() => {
+      attachmentScanScheduled = false;
+      try { injectAttachments(); } catch (err) { console.warn(TAG, 'attachment 扫描异常', err); }
+    }, ATTACHMENT_SCAN_THROTTLE_MS);
+  }
+  function startAttachmentObserver() {
+    // 等 body 就绪
+    if (!document.body) {
+      document.addEventListener('DOMContentLoaded', startAttachmentObserver, { once: true });
+      return;
+    }
+    new MutationObserver(scheduleAttachmentScan).observe(document.body, { childList: true, subtree: true });
+    injectAttachments(); // 也立即跑一次（应对 DOM 已经渲染好的场景）
+  }
+
+  // ===== Lesson 回放流程（v0.2 新增，v0.3 保持不变）=====
   function parsePlayerUrl(playerUrl) {
     try {
       const u = new URL(playerUrl);
@@ -180,7 +189,6 @@
   }
 
   // 跨域请求封装（Tampermonkey GM_xmlhttpRequest）
-  // 扩展版没有这个 API，会抛出明确错误供 UI 提示用户切换 Tampermonkey
   function gmFetch({ url, method, headers }) {
     return new Promise((resolve, reject) => {
       const GM = typeof GM_xmlhttpRequest !== 'undefined' ? GM_xmlhttpRequest
@@ -274,10 +282,8 @@
     return bar;
   }
   function findLessonInsertAnchor() {
-    // 优先：iframe 父级（保证 bar 紧贴播放器上方）
     const iframe = document.querySelector('iframe[src*="rms-v5.xjtu.edu.cn"]');
     if (iframe && iframe.parentElement) return { container: iframe.parentElement, before: iframe };
-    // 兜底：主内容容器
     const mc = document.querySelector('.main-container');
     if (mc) return { container: mc, before: mc.firstElementChild };
     return null;
@@ -292,11 +298,9 @@
     return null;
   }
   async function processLessonActivity(activityId) {
-    // 等 iframe 渲染好（保证 bar 紧贴播放器上方插入）
     await waitFor(() => document.querySelector('iframe[src*="rms-v5.xjtu.edu.cn"]'), IFRAME_WAIT_MS, 200);
     const anchor = findLessonInsertAnchor();
     if (!anchor) { console.warn(TAG, 'lesson 找不到插入锚点'); return; }
-    // 先插 loading bar
     const loadingBar = makeLessonLoadingBar(activityId);
     anchor.container.insertBefore(loadingBar, anchor.before);
     try {
@@ -354,7 +358,6 @@
           popup.appendChild(item);
         }
         a.parentElement.appendChild(popup);
-        // 点击外部关闭气泡
         const onDocClick = (ev) => {
           if (popup && !popup.contains(ev.target) && ev.target !== a) {
             popup.remove(); popup = null; a.innerHTML = ICON_DOWNLOAD;
@@ -393,24 +396,24 @@
       return n;
     };
     if (tryIt() === lessons.length) return;
-    activeObserver = new MutationObserver(() => {
-      if (tryIt() === lessons.length) { disconnectObserver(); console.log(TAG, '列表页所有 lesson 按钮已注入'); }
+    lessonObserver = new MutationObserver(() => {
+      if (tryIt() === lessons.length) { disconnectLessonObserver(); console.log(TAG, '列表页所有 lesson 按钮已注入'); }
     });
-    activeObserver.observe(document.body, { childList: true, subtree: true });
-    activeTimeout = setTimeout(() => {
+    lessonObserver.observe(document.body, { childList: true, subtree: true });
+    lessonTimeout = setTimeout(() => {
       const n = tryIt();
-      console.warn(TAG, `lesson 列表 ${OBSERVE_TIMEOUT_MS}ms 超时，注入 ${n}/${lessons.length}`);
-      disconnectObserver();
-    }, OBSERVE_TIMEOUT_MS);
+      console.warn(TAG, `lesson 列表 ${LESSON_OBSERVE_TIMEOUT_MS}ms 超时，注入 ${n}/${lessons.length}`);
+      disconnectLessonObserver();
+    }, LESSON_OBSERVE_TIMEOUT_MS);
   }
 
-  // ===== 主流程 =====
-  async function run() {
+  // ===== Lesson 主流程（按路由分发；附件流程由 attachment observer 独立处理）=====
+  async function runLessonByRoute() {
     const page = detectPage();
     const sig = JSON.stringify(page);
     if (sig === currentSig) return;
-    disconnectObserver();
-    clearInjections();
+    disconnectLessonObserver();
+    clearLessonInjections();
     currentSig = sig;
     if (page.kind === 'none') return;
 
@@ -420,15 +423,14 @@
       catch (err) { console.warn(TAG, 'activity fetch 失败', err); return; }
       if (activity?.type === 'lesson') {
         await processLessonActivity(page.activityId);
-      } else {
-        await processMaterialActivity(page.activityId);
       }
+      // 非 lesson 类型：attachment observer 已经在管，这里不做事
     } else if (page.kind === 'lesson_list') {
       await processLessonList(page.courseId);
     }
   }
-  function safeRun() {
-    Promise.resolve().then(run).catch((err) => console.warn(TAG, 'run 异常', err));
+  function safeRunLesson() {
+    Promise.resolve().then(runLessonByRoute).catch((err) => console.warn(TAG, 'lesson run 异常', err));
   }
 
   // ===== SPA URL 变化监听 =====
@@ -445,14 +447,19 @@
       return ret;
     };
   });
-  window.addEventListener(LOCATION_EVENT, safeRun);
-  window.addEventListener('hashchange', safeRun);
-  window.addEventListener('popstate', safeRun);
+  window.addEventListener(LOCATION_EVENT, safeRunLesson);
+  window.addEventListener('hashchange', safeRunLesson);
+  window.addEventListener('popstate', safeRunLesson);
+
+  // ===== 启动 =====
+  // 附件 observer：永远挂着，DOM 变化时自动扫并注入（idempotent）。
+  // Lesson 流程：按路由触发一次，路由变化再触发。
+  startAttachmentObserver();
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', safeRun);
+    document.addEventListener('DOMContentLoaded', safeRunLesson);
   } else {
-    safeRun();
+    safeRunLesson();
   }
 
-  console.log(TAG, 'content script loaded');
+  console.log(TAG, 'content script loaded (v0.3 DOM-driven attachments)');
 })();
