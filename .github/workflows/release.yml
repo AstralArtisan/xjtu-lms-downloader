@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version & repo owner
+        id: vars
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          OWNER="${GITHUB_REPOSITORY%/*}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "owner=${OWNER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version=${VERSION} owner=${OWNER}"
+
+      - name: Sync version into manifest.json
+        run: |
+          python - <<'PY'
+          import json, os, pathlib
+          version = os.environ["VERSION"]
+          path = pathlib.Path("manifest.json")
+          data = json.loads(path.read_text(encoding="utf-8"))
+          data["version"] = version
+          path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          print(f"manifest.json version -> {version}")
+          PY
+        env:
+          VERSION: ${{ steps.vars.outputs.version }}
+
+      - name: Build userscript
+        run: python scripts/build-userscript.py "${{ steps.vars.outputs.version }}"
+        env:
+          BUILD_USER: ${{ steps.vars.outputs.owner }}
+
+      - name: Pack extension zip
+        run: |
+          mkdir -p dist
+          zip -r dist/xjtu-lms-downloader-extension.zip \
+            manifest.json content.js icons/ README.md LICENSE
+          ls -la dist/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/xjtu-lms-downloader.user.js
+            dist/xjtu-lms-downloader-extension.zip
