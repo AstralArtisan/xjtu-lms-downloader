@@ -164,6 +164,20 @@
       .catch((err) => console.warn(TAG, 'run 异常', err));
   }
 
+  // 监听 SPA URL 变化：hashchange / popstate 都不会被 history.pushState 触发，
+  // 但 LMS 课件列表 → 课件详情这种内部跳转用的是 pushState，
+  // 所以这里 monkey-patch 一下让 pushState/replaceState 也派发事件。
+  const LOCATION_EVENT = 'xjtu-lms-dl-locationchange';
+  ['pushState', 'replaceState'].forEach((method) => {
+    const orig = history[method];
+    if (typeof orig !== 'function') return;
+    history[method] = function (...args) {
+      const ret = orig.apply(this, args);
+      window.dispatchEvent(new Event(LOCATION_EVENT));
+      return ret;
+    };
+  });
+  window.addEventListener(LOCATION_EVENT, safeRun);
   window.addEventListener('hashchange', safeRun);
   window.addEventListener('popstate', safeRun);
   if (document.readyState === 'loading') {
