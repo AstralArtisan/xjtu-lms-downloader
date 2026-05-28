@@ -77,16 +77,16 @@
 适合**不想装 Tampermonkey** 的同学。但有两个折扣：
 
 1. Chrome 会持续提示"以开发者模式运行的扩展程序"，体验略差。
-2. **目前不支持课程回放下载**（MV3 跨域比 userscript 麻烦，v0.3 再加）。课件附件下载完全 OK。
+2. **目前不支持课程回放下载**（MV3 跨域需要 `host_permissions` + service worker 代理，后续版本会加）。**课件附件下载完全 OK**（v0.3.2 起加了 `"world": "MAIN"` 让 content script 能访问页面 AngularJS）。
 
-如果你只下载 PDF/PPTX 这类附件、用不到回放下载，扩展版完全够用。
+如果你只下载 PDF/PPTX 这类附件、用不到回放下载，扩展版完全够用。需要 Chrome / Edge 111+ 版本（2023 年初发布，目前用户基本都是新版）。
 
 1. 到本仓库的 [Releases 页面](https://github.com/AstralArtisan/xjtu-lms-downloader/releases/latest) 下载 `xjtu-lms-downloader-extension.zip`，**解压**到任意文件夹（解压后是一个含 `manifest.json` 的目录，记住路径）。
 2. 浏览器地址栏输入 `chrome://extensions/`（Edge 用户输入 `edge://extensions/`）回车。
 3. **打开右上角"开发者模式"开关**。
 4. 点左上角"**加载已解压的扩展程序**"，选刚才解压出来的文件夹。
 
-完成。访问课件页，效果与方式 A 完全一致。
+完成。访问课件页，附件下载效果与方式 A 完全一致；回放页则会缺失下载条。
 
 > **更新方式**：删掉旧文件夹，重新下载新版 zip 解压，再次"加载已解压的扩展程序"。或保持文件夹路径不变，覆盖文件后回到扩展页点击插件卡片右下角"刷新"按钮。
 
@@ -131,7 +131,10 @@ MV3 扩展的跨域请求需要 `host_permissions` + service worker 代理，比
 不会。所有请求都直接打到 `lms.xjtu.edu.cn`（课件元数据 + 签名 URL）、`rms-v5.xjtu.edu.cn`（录播平台元数据）、`review-class.xjtu.edu.cn`（实际 MP4 文件）—— **都是西交大自己的域名**，复用你浏览器里已登录的 cookie。没有任何第三方域名、没有任何遥测。源代码完全公开，可自行审计 [`content.js`](content.js)。
 
 **Q：能批量下载整门课所有课件 / 所有回放吗？**
-本版还不支持。整学期所有回放约 50 GB，做"一键全部"需要并发节流和进度条，留到 v0.3。
+本版还不支持。整学期所有回放约 50 GB，做"一键全部"需要并发节流和进度条，留到后续版本。
+
+**Q：升级到 v0.3 后所有 ⬇ 都消失了？**
+v0.3.0 引入了一个 Tampermonkey 沙箱兼容问题，v0.3.1 已修复。如果你卡在 v0.3.0，在 Tampermonkey 管理面板手动点"检查更新"即可拉到最新版。
 
 ---
 
@@ -143,10 +146,15 @@ MV3 扩展的跨域请求需要 `host_permissions` + service worker 代理，比
 git clone https://github.com/AstralArtisan/xjtu-lms-downloader.git
 cd xjtu-lms-downloader
 
-# 改 content.js 后，在 Chrome 里加载已解压扩展即可立即生效
-# 想看 userscript 版本：
+# 改 content.js 后，在 Chrome 里加载已解压扩展即可立即生效。
+# 注意：v0.3+ 依赖 AngularJS scope，扩展加载需要 manifest 里的
+# "world": "MAIN" 配置（已包含）；如果你的浏览器太旧（Chrome < 111），
+# 建议用 Tampermonkey 路径测试 —— unsafeWindow 在所有 TM 版本都有效。
+
+# 生成 Tampermonkey userscript：
 python scripts/build-userscript.py
 # 产物在 dist/xjtu-lms-downloader.user.js
+# 把这个文件拖进 Tampermonkey 安装页就能本地调试
 ```
 
 ### 发新版
@@ -193,6 +201,8 @@ xjtu-lms-downloader/
 
 ## 版本历史
 
+- **v0.3.2** — Chrome / Edge 扩展加 `"world": "MAIN"`（Chrome 111+），让 content script 在 page context 跑，恢复扩展版的附件下载（v0.3 起依赖 AngularJS scope，原 ISOLATED world 拿不到）。README 同步修订。
+- **v0.3.1** — Hotfix：Tampermonkey 沙箱用 `unsafeWindow.angular` 访问页面 AngularJS。v0.3.0 因为 v0.2 已 `@grant GM_xmlhttpRequest` 进了沙箱，`window.angular` 是 wrapper，导致所有附件按钮断掉。`@grant unsafeWindow` 显式声明。
 - **v0.3.0** — 附件下载重构为 DOM-driven：扫所有 `.attachment-body .attachment-row`、从 AngularJS scope 直读 `upload.id`，自动覆盖课件总览页 / 章节页 / `/full-screen` 全屏页等所有有附件的页面。修复"从章节页打开的课件没有 ⬇"的核心场景。代码简化（删除 `fetchReferences` / `currentActivityId` / `OBSERVE_TIMEOUT_MS`）。
 - **v0.2.0** — 新增课程回放下载（lesson 类型）：iframe 上方下载条 + lesson 列表页每行 ⬇；两路（INSTRUCTOR / ENCODER）自由选择；README 加 ffmpeg 合成示例。Chrome 扩展版回放降级。
 - **v0.1.2** — ⬇ 图标换成内联 SVG（修 Edge 字符过小的字体回退问题），加载状态自带旋转动画。
