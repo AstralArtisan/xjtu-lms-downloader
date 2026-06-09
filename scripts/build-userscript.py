@@ -28,8 +28,8 @@ META_TEMPLATE = """// ==UserScript==
 // @name:zh-CN   思源学堂课件下载助手
 // @namespace    https://github.com/{user}/xjtu-lms-downloader
 // @version      {version}
-// @description  在西安交大思源学堂 LMS 课件详情页为每个附件追加 ⬇ 下载按钮，并支持课程回放（lesson）的一键下载，无视老师是否开启下载。
-// @description:zh-CN 在西安交大思源学堂 LMS 课件详情页为每个附件追加 ⬇ 下载按钮，并支持课程回放（lesson）的一键下载，无视老师是否开启下载。
+// @description  在西安交大思源学堂 LMS 课件页为每个附件追加 ⬇ 下载按钮，支持勾选/全选附件一键批量下载，并支持课程回放（lesson）的一键下载，无视老师是否开启下载。
+// @description:zh-CN 在西安交大思源学堂 LMS 课件页为每个附件追加 ⬇ 下载按钮，支持勾选/全选附件一键批量下载，并支持课程回放（lesson）的一键下载，无视老师是否开启下载。
 // @author       {user}
 // @match        https://lms.xjtu.edu.cn/*
 // @icon         https://lms.xjtu.edu.cn/favicon.ico

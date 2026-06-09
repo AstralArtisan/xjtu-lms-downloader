@@ -23,6 +23,7 @@
 (() => {
   const TAG = '[XJTU LMS Downloader]';
   const ATT_ATTR = 'data-xjtu-att';        // 附件按钮专用 marker（v0.3）
+  const CB_ATTR = 'data-xjtu-cb';          // 批量选择复选框 marker（v0.4）
   const DL_ATTR = 'data-xjtu-dl';          // lesson 按钮 / popup marker
   const BAR_ATTR = 'data-xjtu-dl-bar';     // lesson 下载条 marker
   const LIST_BTN_FLAG = 'xjtuLessonBtn';   // lesson 列表行 dataset flag
@@ -32,6 +33,7 @@
   const ATTACHMENT_SCAN_THROTTLE_MS = 200;
   const LESSON_OBSERVE_TIMEOUT_MS = 8000;
   const IFRAME_WAIT_MS = 6000;
+  const BATCH_THROTTLE_MS = 700;           // 批量下载逐项触发间隔（避免浏览器丢下载）
 
   // ===== SVG 图标（跨浏览器渲染一致，避免 Unicode 字符的字体回退问题）=====
   const ICON_DOWNLOAD = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="18" height="18" fill="currentColor" aria-hidden="true" style="vertical-align:middle;display:inline-block;"><path d="M8 1a1 1 0 0 1 1 1v7.586l2.293-2.293a1 1 0 1 1 1.414 1.414l-4 4a1 1 0 0 1-1.414 0l-4-4a1 1 0 1 1 1.414-1.414L7 9.586V2a1 1 0 0 1 1-1zm-5 12h10a1 1 0 1 1 0 2H3a1 1 0 1 1 0-2z"/></svg>';
@@ -156,9 +158,10 @@
   function injectAttachments() {
     const rows = document.querySelectorAll('.attachment-body .attachment-row');
     if (rows.length === 0) return 0;
-    let injected = 0, sawAngular = false;
+    let injected = 0, pending = 0, sawAngular = false;
     for (const row of rows) {
       if (row.querySelector(`[${ATT_ATTR}]`)) continue;
+      pending++; // 本轮待注入的行（已注入的行在上面 continue 掉，不计）
       let upload;
       try {
         const ng = pageWindow.angular;
@@ -166,12 +169,15 @@
         upload = ng?.element?.(row)?.scope?.()?.upload;
       } catch { continue; }
       if (!upload?.id || !upload?.name) continue;
+      row.appendChild(makeAttachmentCheckbox(upload));
       row.appendChild(makeAttachmentAnchor(upload.id, upload.name));
       injected++;
     }
     if (injected > 0) {
       console.log(TAG, `附件注入 ${injected} 个（DOM 内总 .attachment-row=${rows.length}）`);
-    } else if (rows.length > 0 && !sawAngular) {
+    } else if (pending > 0 && !sawAngular) {
+      // 只在"确有待注入的行、却因 angular 不可达而一个没注入成功"时才告警；
+      // 稳态下所有行都已注入（pending=0），不再每个扫描 tick 误刷此条。
       console.warn(TAG, '检测到 .attachment-row 但拿不到 angular —— 可能 Tampermonkey 沙箱阻断了 pageWindow 访问');
     }
     return injected;
@@ -184,7 +190,7 @@
     attachmentScanScheduled = true;
     setTimeout(() => {
       attachmentScanScheduled = false;
-      try { injectAttachments(); } catch (err) { console.warn(TAG, 'attachment 扫描异常', err); }
+      try { injectAttachments(); updateBatchBar(); } catch (err) { console.warn(TAG, 'attachment 扫描异常', err); }
     }, ATTACHMENT_SCAN_THROTTLE_MS);
   }
   function startAttachmentObserver() {
@@ -195,6 +201,222 @@
     }
     new MutationObserver(scheduleAttachmentScan).observe(document.body, { childList: true, subtree: true });
     injectAttachments(); // 也立即跑一次（应对 DOM 已经渲染好的场景）
+    updateBatchBar();
+  }
+
+  // ===== 批量选择 & 一键下载（v0.4）=====
+  // 复选框注入到每个 .attachment-row（与 ⬇ 同生命周期），选择态按 uploadId 跟踪，
+  // 不依赖 DOM 节点——Angular 重渲染后由 injectAttachments 重新注入并恢复勾选态。
+  // 下载走节流串行队列：逐个调同源 /api/uploads/{id}/url 再 triggerDownload，与单个
+  // ⬇ 完全相同的机制，无需跨域 fetch / GM / @connect。个别附件因所属单元未发布而
+  // 返回 403（既有限制）会被收集进失败列表，结尾汇总并可重试。
+  const selected = new Map();   // uploadId -> { id, name, size }
+  let barRefs = null;           // 浮动工具条的 DOM 引用集合（懒建）
+  let batchRunning = false;
+  let batchCancelled = false;
+
+  function makeAttachmentCheckbox(upload) {
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.setAttribute(CB_ATTR, '1');
+    cb.dataset.uploadId = String(upload.id);
+    cb.title = '勾选以批量下载';
+    cb.checked = selected.has(upload.id);
+    cb.style.cssText = 'margin-left:14px;width:16px;height:16px;cursor:pointer;vertical-align:middle;accent-color:#2c84e6';
+    cb.addEventListener('click', (e) => e.stopPropagation());
+    cb.addEventListener('change', () => {
+      if (cb.checked) selected.set(upload.id, { id: upload.id, name: upload.name, size: upload.size || 0 });
+      else selected.delete(upload.id);
+      updateBatchBar();
+    });
+    return cb;
+  }
+
+  function syncCheckboxes() {
+    document.querySelectorAll(`[${CB_ATTR}]`).forEach((cb) => {
+      cb.checked = selected.has(Number(cb.dataset.uploadId));
+    });
+  }
+
+  function pageHasAttachments() {
+    return !!document.querySelector('.attachment-body .attachment-row');
+  }
+
+  // 选中本页 DOM 内所有附件（含"查看文件"折叠未展开的——Angular 已预渲染进 DOM）。
+  function selectAllOnPage() {
+    const rows = document.querySelectorAll('.attachment-body .attachment-row');
+    let added = 0;
+    for (const row of rows) {
+      let upload;
+      try { upload = pageWindow.angular?.element?.(row)?.scope?.()?.upload; } catch { continue; }
+      if (!upload?.id || !upload?.name) continue;
+      if (!selected.has(upload.id)) added++;
+      selected.set(upload.id, { id: upload.id, name: upload.name, size: upload.size || 0 });
+    }
+    console.log(TAG, `全选本页：共选中 ${selected.size} 项（本次新增 ${added}，DOM 内 .attachment-row=${rows.length}）`);
+    syncCheckboxes();
+    updateBatchBar();
+  }
+
+  function clearSelection() {
+    selected.clear();
+    syncCheckboxes();
+    updateBatchBar();
+  }
+
+  function ensureBatchBar() {
+    if (barRefs && document.body && document.body.contains(barRefs.root)) return barRefs;
+    const root = document.createElement('div');
+    root.id = 'xjtu-batch-bar';
+    root.style.cssText = 'position:fixed;right:20px;bottom:20px;z-index:2147483646;background:#fff;border:1px solid #c8e0ff;border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,0.18);padding:12px 14px;font-family:system-ui,-apple-system,sans-serif;font-size:13px;color:#333;max-width:420px';
+
+    const selRow = document.createElement('div');
+    selRow.style.cssText = 'display:flex;gap:10px;align-items:center;flex-wrap:wrap';
+    const info = document.createElement('div');
+    info.style.cssText = 'min-width:150px';
+    const btnAll = document.createElement('button');
+    btnAll.textContent = '全选本页';
+    const btnClear = document.createElement('button');
+    btnClear.textContent = '清空';
+    [btnAll, btnClear].forEach((b) => { b.style.cssText = 'padding:6px 10px;border:1px solid #d0d7de;background:#f6f8fa;border-radius:6px;cursor:pointer;font-size:13px;color:#333'; });
+    const btnDl = document.createElement('button');
+    btnDl.style.cssText = 'padding:6px 14px;border:none;background:#2c84e6;color:#fff;border-radius:6px;cursor:pointer;font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:6px';
+    btnDl.innerHTML = `${ICON_DOWNLOAD}<span>下载选中</span>`;
+    selRow.append(info, btnAll, btnClear, btnDl);
+
+    const progRow = document.createElement('div');
+    progRow.style.cssText = 'display:none;flex-direction:column;gap:8px';
+    const progText = document.createElement('div');
+    progText.style.cssText = 'color:#333;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:392px';
+    const progTrack = document.createElement('div');
+    progTrack.style.cssText = 'height:6px;background:#e6eef7;border-radius:3px;overflow:hidden';
+    const progFill = document.createElement('div');
+    progFill.style.cssText = 'height:100%;width:0%;background:#2c84e6;transition:width .2s';
+    progTrack.appendChild(progFill);
+    const btnCancel = document.createElement('button');
+    btnCancel.textContent = '取消';
+    btnCancel.style.cssText = 'align-self:flex-start;padding:5px 10px;border:1px solid #d0d7de;background:#f6f8fa;border-radius:6px;cursor:pointer;font-size:12px;color:#333';
+    progRow.append(progText, progTrack, btnCancel);
+
+    root.append(selRow, progRow);
+    (document.body || document.documentElement).appendChild(root);
+
+    btnAll.addEventListener('click', selectAllOnPage);
+    btnClear.addEventListener('click', clearSelection);
+    btnDl.addEventListener('click', () => { if (selected.size) startBatch([...selected.values()]); });
+    btnCancel.addEventListener('click', () => { batchCancelled = true; btnCancel.textContent = '正在取消…'; btnCancel.disabled = true; });
+
+    barRefs = { root, selRow, info, btnAll, btnClear, btnDl, progRow, progText, progFill, btnCancel };
+    return barRefs;
+  }
+
+  function updateBatchBar() {
+    if (!pageHasAttachments() && selected.size === 0) {
+      if (barRefs && barRefs.root && !batchRunning) barRefs.root.style.display = 'none';
+      return;
+    }
+    const refs = ensureBatchBar();
+    if (!batchRunning) {
+      refs.root.style.display = 'block';
+      refs.selRow.style.display = 'flex';
+      refs.progRow.style.display = 'none';
+    }
+    const empty = selected.size === 0;
+    let total = 0;
+    selected.forEach((v) => { total += (v.size || 0); });
+    const sizeStr = formatSize(total);
+    refs.info.innerHTML = empty
+      ? '<span style="color:#666">勾选课件批量下载</span>'
+      : `已选 <b>${selected.size}</b> 项${sizeStr ? ` · 共约 <b>${sizeStr}</b>` : ''}`;
+    refs.btnClear.style.display = empty ? 'none' : '';
+    refs.btnDl.disabled = empty;
+    refs.btnDl.style.opacity = empty ? '0.5' : '1';
+    refs.btnDl.style.cursor = empty ? 'not-allowed' : 'pointer';
+    refs.btnDl.querySelector('span').textContent = empty ? '下载选中' : `下载选中 (${selected.size})`;
+  }
+
+  function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+  async function fetchUploadUrl(id) {
+    const r = await fetch(`/api/uploads/${id}/url`, { credentials: 'include' });
+    if (!r.ok) {
+      let msg = `HTTP ${r.status}`;
+      try { const d = await r.json(); if (d?.message) msg = d.message; } catch { /* 非 JSON 错误体 */ }
+      throw new Error(msg);
+    }
+    const d = await r.json();
+    if (!d?.url) throw new Error('empty url');
+    return d.url;
+  }
+
+  async function startBatch(items) {
+    if (batchRunning) return;
+    items = (items || []).filter((it) => it && it.id);
+    if (!items.length) return;
+    batchRunning = true;
+    batchCancelled = false;
+
+    const refs = ensureBatchBar();
+    const oldSummary = refs.root.querySelector('[data-xjtu-summary]');
+    if (oldSummary) oldSummary.remove();
+    refs.root.style.display = 'block';
+    refs.selRow.style.display = 'none';
+    refs.progRow.style.display = 'flex';
+    refs.progFill.style.width = '0%';
+    refs.btnCancel.disabled = false;
+    refs.btnCancel.textContent = '取消';
+
+    const failures = [];
+    let ok = 0;
+    for (let i = 0; i < items.length; i++) {
+      if (batchCancelled) break;
+      const it = items[i];
+      refs.progText.textContent = `下载中 ${i + 1}/${items.length} · ${it.name || ('#' + it.id)}`;
+      refs.progFill.style.width = `${Math.round((i / items.length) * 100)}%`;
+      try {
+        const url = await fetchUploadUrl(it.id);
+        triggerDownload(url, it.name || '');
+        ok++;
+      } catch (err) {
+        console.warn(TAG, '批量下载失败', it.id, it.name, err);
+        failures.push({ id: it.id, name: it.name, size: it.size, error: err.message });
+      }
+      if (i < items.length - 1 && !batchCancelled) await sleep(BATCH_THROTTLE_MS);
+    }
+    refs.progFill.style.width = '100%';
+    batchRunning = false;
+    showBatchSummary(ok, failures, items.length, batchCancelled);
+  }
+
+  function showBatchSummary(ok, failures, total, cancelled) {
+    const refs = ensureBatchBar();
+    refs.progRow.style.display = 'none';
+    refs.selRow.style.display = 'flex';
+    updateBatchBar();
+
+    const prev = refs.root.querySelector('[data-xjtu-summary]');
+    if (prev) prev.remove();
+    const summary = document.createElement('div');
+    summary.setAttribute('data-xjtu-summary', '1');
+    summary.style.cssText = 'margin-top:8px;padding:8px 10px;border-radius:6px;font-size:12px;line-height:1.5;max-height:160px;overflow:auto;' +
+      (failures.length ? 'background:#fff7e6;border:1px solid #ffd591;color:#874d00' : 'background:#f0fbf0;border:1px solid #b7eb8f;color:#237804');
+    let html = `<b>${cancelled ? '已取消' : '完成'}</b>：成功 ${ok}/${total}`;
+    if (failures.length) {
+      html += ` · 失败 ${failures.length}<br>` +
+        failures.map((f) => `· ${f.name || ('#' + f.id)}（${f.error}）`).join('<br>');
+    }
+    summary.innerHTML = html;
+    if (failures.length) {
+      const retry = document.createElement('button');
+      retry.textContent = `重试失败项 (${failures.length})`;
+      retry.style.cssText = 'margin-top:8px;padding:5px 12px;border:none;background:#fa8c16;color:#fff;border-radius:6px;cursor:pointer;font-size:12px';
+      retry.addEventListener('click', () => { summary.remove(); startBatch(failures.map((f) => ({ id: f.id, name: f.name, size: f.size }))); });
+      summary.appendChild(document.createElement('br'));
+      summary.appendChild(retry);
+    } else {
+      setTimeout(() => { if (summary.isConnected) summary.remove(); }, 6000);
+    }
+    refs.root.appendChild(summary);
   }
 
   // ===== Lesson 回放流程（v0.2 新增，v0.3 保持不变）=====
@@ -482,5 +704,5 @@
     safeRunLesson();
   }
 
-  console.log(TAG, 'content script loaded (v0.3 DOM-driven attachments)');
+  console.log(TAG, 'content script loaded (v0.4 批量勾选下载)');
 })();

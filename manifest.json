@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "思源学堂课件下载助手",
-  "version": "0.1.0",
-  "description": "在西安交大思源学堂 LMS 课件详情页为每个附件追加下载按钮，无论老师是否开启下载。",
+  "version": "0.4.0",
+  "description": "在西安交大思源学堂 LMS 课件页为每个附件追加下载按钮，并支持勾选/全选一键批量下载，无论老师是否开启下载。",
   "icons": {
     "16": "icons/icon-16.png",
     "48": "icons/icon-48.png",
