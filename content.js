@@ -87,10 +87,14 @@
     if (lessonTimeout) { clearTimeout(lessonTimeout); lessonTimeout = null; }
   }
   function clearLessonInjections() {
-    // 只清 lesson 相关的 UI（DL_ATTR + BAR_ATTR + LIST_BTN_FLAG）；
+    // 只清 lesson 相关的 UI（DL_ATTR + BAR_ATTR + LIST_BTN_FLAG + 视频批量条/复选框）；
     // 附件按钮（ATT_ATTR）由 attachment observer 管理，不动。
     document.querySelectorAll(`[${DL_ATTR}],[${BAR_ATTR}]`).forEach((el) => el.remove());
     document.querySelectorAll(`[data-${LIST_BTN_FLAG}]`).forEach((el) => { delete el.dataset[LIST_BTN_FLAG]; });
+    const vbar = document.getElementById('xjtu-video-bar');
+    if (vbar) vbar.remove();
+    document.querySelectorAll(`[${VIDEO_CB_ATTR}]`).forEach((el) => el.remove());
+    resetVideoSelection();
   }
   function formatSize(bytes) {
     if (!bytes || bytes <= 0) return '';
@@ -622,6 +626,8 @@
     if (!lessons.length) return;
     const titleToId = new Map(lessons.map((l) => [l.title, l.id]));
     console.log(TAG, `lesson 列表 ${lessons.length} 节`);
+    // 浮动批量条：勾选 + 路数开关 + 全选/清空/下载选中（视频下载走跨域 JWT，仅 Tampermonkey 版可下）
+    ensureLmsVideoBar(() => lessons.map((l) => ({ key: l.id, label: l.title, load: () => loadLessonVideos(l.id) })));
     const tryIt = () => {
       const titleEls = [...document.querySelectorAll('a.title.ng-binding.ng-scope')];
       let n = 0;
@@ -632,6 +638,7 @@
         if (el.dataset[LIST_BTN_FLAG]) { n++; continue; }
         const row = el.closest('[class*="lesson"], [class*="activity"], li');
         if (!row) continue;
+        row.appendChild(makeVideoCheckbox(lessonId, { key: lessonId, label: title, load: () => loadLessonVideos(lessonId) }));
         row.appendChild(makeLessonListButton(lessonId));
         el.dataset[LIST_BTN_FLAG] = '1';
         n++;
@@ -648,6 +655,423 @@
       console.warn(TAG, `lesson 列表 ${LESSON_OBSERVE_TIMEOUT_MS}ms 超时，注入 ${n}/${lessons.length}`);
       disconnectLessonObserver();
     }, LESSON_OBSERVE_TIMEOUT_MS);
+  }
+
+  // ===== 视频回放批量下载（v1.0）—— RMS 直录播面板 & LMS 录播教材列表共用 =====
+  // 与 v0.4 课件批量同构：复选框 + 全选/清空/下载选中 + 节流队列 + 进度 + 失败重试。
+  // 差异：每节回放有两路（老师路 INSTRUCTOR / 电脑路 ENCODER），用顶部"路数"开关选择；
+  // 体积大（每路 ~0.5–1GB），节流间隔更长。每个 item 自带 load() 拿该节 videos[]：
+  //   RMS → fetchRmsCaptureVideos；LMS → loadLessonVideos。下载仍走 triggerDownload(<a download>)。
+  const VIDEO_CB_ATTR = 'data-xjtu-vcb';
+  const VIDEO_THROTTLE_MS = 1000;
+  const videoSelected = new Map();   // key(string) -> { key, label, load:()=>Promise<videos[]> }
+  let videoTrack = 'ENCODER';        // 'ENCODER' | 'INSTRUCTOR' | 'BOTH'，默认电脑路
+  let videoControls = null;          // 当前已挂载的控制条 refs（RMS 面板 footer 或 LMS 浮条内）
+  let videoGetAll = null;            // ()=>item[]，供"全选"
+  let videoBatchRunning = false;
+  let videoBatchCancelled = false;
+
+  function makeVideoCheckbox(key, item) {
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.setAttribute(VIDEO_CB_ATTR, '1');
+    cb.dataset.vkey = String(key);
+    cb.title = '勾选以批量下载';
+    cb.checked = videoSelected.has(String(key));
+    cb.style.cssText = 'width:16px;height:16px;cursor:pointer;flex:none;accent-color:#2c84e6';
+    cb.addEventListener('click', (e) => e.stopPropagation());
+    cb.addEventListener('change', () => {
+      if (cb.checked) videoSelected.set(String(key), item);
+      else videoSelected.delete(String(key));
+      refreshVideoControls();
+    });
+    return cb;
+  }
+  function videoSyncCheckboxes() {
+    document.querySelectorAll(`[${VIDEO_CB_ATTR}]`).forEach((cb) => { cb.checked = videoSelected.has(String(cb.dataset.vkey)); });
+  }
+  function videoSelectAll() {
+    if (!videoGetAll) return;
+    for (const it of videoGetAll()) videoSelected.set(String(it.key), it);
+    videoSyncCheckboxes();
+    refreshVideoControls();
+  }
+  function videoClearSelection() {
+    videoSelected.clear();
+    videoSyncCheckboxes();
+    refreshVideoControls();
+  }
+  function resetVideoSelection() {
+    videoSelected.clear();
+    videoControls = null;
+    videoGetAll = null;
+    videoBatchRunning = false;
+    videoBatchCancelled = false;
+  }
+  function pickTracks(videos, mode) {
+    if (mode === 'BOTH') return videos;
+    const m = videos.filter((v) => v.label === mode);
+    return m.length ? m : videos; // 找不到对应路时退化为全部
+  }
+
+  // 把"路数开关 + 全选/清空/下载选中 + 进度"挂进给定容器；getAll 用于全选
+  function mountVideoControls(container, getAll) {
+    videoGetAll = getAll;
+    const root = document.createElement('div');
+    root.style.cssText = 'border-top:1px solid #eef2f7;padding:8px 10px;display:flex;flex-direction:column;gap:8px;font-size:13px;flex:none';
+    const trackRow = document.createElement('div');
+    trackRow.style.cssText = 'display:flex;align-items:center;gap:6px;flex-wrap:wrap';
+    const tlabel = document.createElement('span'); tlabel.textContent = '下载'; tlabel.style.cssText = 'color:#666';
+    trackRow.appendChild(tlabel);
+    const seg = {};
+    [{ v: 'ENCODER', t: '电脑路 ♪' }, { v: 'INSTRUCTOR', t: '老师路' }, { v: 'BOTH', t: '两路' }].forEach((o) => {
+      const b = document.createElement('button');
+      b.textContent = o.t;
+      b.style.cssText = 'padding:3px 9px;border:1px solid #d0d7de;background:#fff;border-radius:6px;cursor:pointer;font-size:12px;color:#333';
+      b.addEventListener('click', () => { videoTrack = o.v; paintSeg(); });
+      seg[o.v] = b; trackRow.appendChild(b);
+    });
+    function paintSeg() {
+      for (const v in seg) {
+        const on = v === videoTrack;
+        seg[v].style.background = on ? '#2c84e6' : '#fff';
+        seg[v].style.color = on ? '#fff' : '#333';
+        seg[v].style.borderColor = on ? '#2c84e6' : '#d0d7de';
+      }
+    }
+    paintSeg();
+
+    const actRow = document.createElement('div');
+    actRow.style.cssText = 'display:flex;align-items:center;gap:8px;flex-wrap:wrap';
+    const info = document.createElement('div'); info.style.cssText = 'flex:1;min-width:80px;color:#666';
+    const btnAll = document.createElement('button'); btnAll.textContent = '全选';
+    const btnClear = document.createElement('button'); btnClear.textContent = '清空';
+    [btnAll, btnClear].forEach((b) => { b.style.cssText = 'padding:5px 10px;border:1px solid #d0d7de;background:#f6f8fa;border-radius:6px;cursor:pointer;font-size:12px;color:#333'; });
+    const btnDl = document.createElement('button');
+    btnDl.style.cssText = 'padding:5px 12px;border:none;background:#2c84e6;color:#fff;border-radius:6px;cursor:pointer;font-size:12px;font-weight:600;display:inline-flex;align-items:center;gap:5px';
+    btnDl.innerHTML = `${ICON_DOWNLOAD}<span>下载选中</span>`;
+    actRow.append(info, btnAll, btnClear, btnDl);
+
+    const prog = document.createElement('div');
+    prog.style.cssText = 'display:none;flex-direction:column;gap:6px';
+    const progText = document.createElement('div'); progText.style.cssText = 'color:#333;white-space:nowrap;overflow:hidden;text-overflow:ellipsis';
+    const progTrack = document.createElement('div'); progTrack.style.cssText = 'height:6px;background:#e6eef7;border-radius:3px;overflow:hidden';
+    const progFill = document.createElement('div'); progFill.style.cssText = 'height:100%;width:0%;background:#2c84e6;transition:width .2s';
+    progTrack.appendChild(progFill);
+    const btnCancel = document.createElement('button'); btnCancel.textContent = '取消';
+    btnCancel.style.cssText = 'align-self:flex-start;padding:4px 10px;border:1px solid #d0d7de;background:#f6f8fa;border-radius:6px;cursor:pointer;font-size:12px;color:#333';
+    prog.append(progText, progTrack, btnCancel);
+
+    root.append(trackRow, actRow, prog);
+    container.appendChild(root);
+
+    btnAll.addEventListener('click', videoSelectAll);
+    btnClear.addEventListener('click', videoClearSelection);
+    btnDl.addEventListener('click', () => { if (videoSelected.size && !videoBatchRunning) startVideoBatch([...videoSelected.values()]); });
+    btnCancel.addEventListener('click', () => { videoBatchCancelled = true; btnCancel.textContent = '正在取消…'; btnCancel.disabled = true; });
+
+    videoControls = { root, info, btnDl, actRow, trackRow, prog, progText, progFill, btnCancel };
+    refreshVideoControls();
+    return videoControls;
+  }
+  // LMS 录播教材列表页用：懒建一个浮动条并把控制条挂进去
+  function ensureLmsVideoBar(getAll) {
+    let bar = document.getElementById('xjtu-video-bar');
+    if (bar) { videoGetAll = getAll; return bar; }
+    bar = document.createElement('div');
+    bar.id = 'xjtu-video-bar';
+    bar.style.cssText = 'position:fixed;right:20px;bottom:20px;z-index:2147483646;width:320px;max-width:calc(100vw - 40px);background:#fff;border:1px solid #c8e0ff;border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,0.18);font-family:system-ui,-apple-system,sans-serif;color:#333;overflow:hidden';
+    const head = document.createElement('div');
+    head.style.cssText = 'padding:9px 11px;font-weight:600;font-size:13px;display:flex;align-items:center;gap:6px';
+    head.innerHTML = `${ICON_DOWNLOAD}<span>批量下载回放</span>`;
+    bar.appendChild(head);
+    document.body.appendChild(bar);
+    mountVideoControls(bar, getAll);
+    return bar;
+  }
+  function refreshVideoControls() {
+    if (!videoControls) return;
+    const n = videoSelected.size;
+    const busy = videoBatchRunning;
+    videoControls.info.textContent = n ? `已选 ${n} 节（视频较大，注意磁盘空间）` : '勾选要下载的回放';
+    videoControls.btnDl.querySelector('span').textContent = n ? `下载选中 (${n})` : '下载选中';
+    videoControls.btnDl.disabled = !n || busy;
+    videoControls.btnDl.style.opacity = (!n || busy) ? '0.5' : '1';
+    videoControls.btnDl.style.cursor = (!n || busy) ? 'not-allowed' : 'pointer';
+  }
+  async function startVideoBatch(items) {
+    if (videoBatchRunning) return;
+    items = (items || []).filter(Boolean);
+    if (!items.length) return;
+    videoBatchRunning = true;
+    videoBatchCancelled = false;
+    const c = videoControls;
+    if (c) {
+      const oldSum = c.root.querySelector('[data-xjtu-vsum]'); if (oldSum) oldSum.remove();
+      c.actRow.style.display = 'none'; c.trackRow.style.display = 'none';
+      c.prog.style.display = 'flex'; c.progFill.style.width = '0%';
+      c.btnCancel.disabled = false; c.btnCancel.textContent = '取消';
+    }
+    const mode = videoTrack;
+    const failures = []; let ok = 0, files = 0;
+    for (let i = 0; i < items.length; i++) {
+      if (videoBatchCancelled) break;
+      const it = items[i];
+      if (c) { c.progText.textContent = `下载中 ${i + 1}/${items.length} · ${it.label}`; c.progFill.style.width = `${Math.round((i / items.length) * 100)}%`; }
+      try {
+        const videos = await it.load();
+        const picks = pickTracks(videos, mode).filter((v) => v.download_url);
+        if (!picks.length) throw new Error('无可下载视频');
+        for (const v of picks) {
+          if (videoBatchCancelled) break;
+          const fname = `${it.label}-${describeLabel(v.label).title}.mp4`.replace(/[\\/:*?"<>|]+/g, '_');
+          triggerDownload(v.download_url, fname);
+          files++;
+          await sleep(VIDEO_THROTTLE_MS);
+        }
+        ok++;
+      } catch (err) {
+        console.warn(TAG, '视频批量下载失败', it.label, err);
+        failures.push({ key: it.key, label: it.label, load: it.load, error: err.message });
+      }
+    }
+    if (c) c.progFill.style.width = '100%';
+    videoBatchRunning = false;
+    showVideoBatchSummary(ok, failures, items.length, files, videoBatchCancelled);
+  }
+  function showVideoBatchSummary(ok, failures, total, files, cancelled) {
+    const c = videoControls;
+    if (!c) return;
+    c.prog.style.display = 'none'; c.actRow.style.display = 'flex'; c.trackRow.style.display = 'flex';
+    refreshVideoControls();
+    const prev = c.root.querySelector('[data-xjtu-vsum]'); if (prev) prev.remove();
+    const sum = document.createElement('div');
+    sum.setAttribute('data-xjtu-vsum', '1');
+    sum.style.cssText = 'padding:7px 9px;border-radius:6px;font-size:12px;line-height:1.5;max-height:130px;overflow:auto;' +
+      (failures.length ? 'background:#fff7e6;border:1px solid #ffd591;color:#874d00' : 'background:#f0fbf0;border:1px solid #b7eb8f;color:#237804');
+    let html = `<b>${cancelled ? '已取消' : '完成'}</b>：成功 ${ok}/${total} 节，共触发 ${files} 个下载`;
+    if (failures.length) html += ` · 失败 ${failures.length}<br>` + failures.map((f) => `· ${f.label}（${f.error}）`).join('<br>');
+    sum.innerHTML = html;
+    if (failures.length) {
+      const retry = document.createElement('button');
+      retry.textContent = `重试失败项 (${failures.length})`;
+      retry.style.cssText = 'margin-top:6px;padding:4px 10px;border:none;background:#fa8c16;color:#fff;border-radius:6px;cursor:pointer;font-size:12px';
+      retry.addEventListener('click', () => { sum.remove(); startVideoBatch(failures.map((f) => ({ key: f.key, label: f.label, load: f.load }))); });
+      sum.appendChild(document.createElement('br'));
+      sum.appendChild(retry);
+    } else {
+      setTimeout(() => { if (sum.isConnected) sum.remove(); }, 8000);
+    }
+    c.root.appendChild(sum);
+  }
+
+  // ===== 直录播（RMS 资源管理平台 rms-v5）回放下载（v0.5）=====
+  // 调课的回放可能只出现在「直录播」(RMS) 而不同步到 LMS「录播教材」。RMS 录播课程页
+  //   https://rms-v5.xjtu.edu.cn/my-capture-courses/{courseId}/preview-detail
+  // 按周列出该课全部次课（含调课）。这里在 RMS 页注入一个浮动面板，从同域 cookie API
+  // 取全部次课，逐节懒加载两路（老师路/电脑路）下载。全程同域 fetch + <a download>，
+  // 扩展/油猴一致，无需 GM/@connect（download_url 在 review-class，<a download> 直接可下）。
+  const RMS_HOST = 'rms-v5.xjtu.edu.cn';
+  const RMS_COURSE_RE = /\/my-capture-courses\/(\d+)(?:\/|$)/;
+  const RMS_PANEL_ID = 'xjtu-rms-panel';
+  let rmsPanel = null;          // { root, body, countEl }
+  let rmsCurrentSig = null;
+
+  function detectRmsCourseId() {
+    if (location.hostname !== RMS_HOST) return null;
+    const m = location.pathname.match(RMS_COURSE_RE);
+    return m ? m[1] : null;
+  }
+  async function fetchRmsSchedules(courseId) {
+    const r = await fetch(`/api/frontend/study-capture-courses/${courseId}/schedules?in_course_preview=false`, { credentials: 'include' });
+    if (!r.ok) throw new Error(`schedules ${r.status}`);
+    return (await r.json()).data || [];
+  }
+  async function fetchRmsCaptureVideos(courseId, captureCode) {
+    const r = await fetch(`/api/frontend/study-capture-courses/${courseId}/captures/${captureCode}`, { credentials: 'include' });
+    if (!r.ok) throw new Error(`capture ${r.status}`);
+    const d = (await r.json()).data || {};
+    return d.videos || d.lesson_videos || [];
+  }
+  // UTC ISO → 北京时间「MM.DD 周X HH:MM-HH:MM」
+  function rmsFmtTime(startIso, endIso) {
+    try {
+      const tz = 'Asia/Shanghai';
+      const s = new Date(startIso);
+      const date = s.toLocaleDateString('zh-CN', { timeZone: tz, month: '2-digit', day: '2-digit' });
+      const wk = s.toLocaleDateString('zh-CN', { timeZone: tz, weekday: 'short' });
+      const st = s.toLocaleTimeString('zh-CN', { timeZone: tz, hour: '2-digit', minute: '2-digit', hour12: false });
+      let et = '';
+      if (endIso) et = new Date(endIso).toLocaleTimeString('zh-CN', { timeZone: tz, hour: '2-digit', minute: '2-digit', hour12: false });
+      return `${date} ${wk} ${st}${et ? '-' + et : ''}`;
+    } catch { return ''; }
+  }
+
+  // 两路选择气泡（固定定位，按钮 rect 计算位置，避免被面板滚动区裁剪）
+  function buildRmsTrackPopup(videos, onPick) {
+    const popup = document.createElement('div');
+    popup.setAttribute(DL_ATTR, '1');
+    popup.style.cssText = 'position:fixed;z-index:2147483647;background:white;border:1px solid #ddd;border-radius:6px;box-shadow:0 4px 12px rgba(0,0,0,0.15);padding:6px;display:flex;flex-direction:column;gap:2px;min-width:240px;font-family:inherit;font-size:13px';
+    for (const v of videos) {
+      const { title, desc } = describeLabel(v.label);
+      const size = formatSize(v.size);
+      const item = document.createElement('a');
+      item.href = v.download_url || '#';
+      if (v.download_url) item.download = '';
+      item.style.cssText = 'display:flex;align-items:center;gap:8px;padding:8px 10px;color:#2c84e6;text-decoration:none;border-radius:4px';
+      item.onmouseenter = () => { item.style.background = '#eef6ff'; };
+      item.onmouseleave = () => { item.style.background = 'transparent'; };
+      item.innerHTML =
+        `${ICON_DOWNLOAD}` +
+        `<div style="line-height:1.4"><strong>${title}</strong> <span style="color:#666">${size}</span>${v.is_best_audio ? ' <span title="最佳音质" style="color:#996600">♪</span>' : ''}<br>` +
+        `<span style="font-size:11px;color:#888">${desc}</span></div>`;
+      item.addEventListener('click', () => { setTimeout(onPick, 100); });
+      popup.appendChild(item);
+    }
+    return popup;
+  }
+  function makeRmsCaptureButton(courseId, captureCode) {
+    const a = document.createElement('a');
+    a.innerHTML = ICON_DOWNLOAD;
+    a.href = '#';
+    a.setAttribute(DL_ATTR, '1');
+    a.setAttribute('title', '下载回放（点击展开两路）');
+    a.style.cssText = 'color:#2c84e6;cursor:pointer;text-decoration:none;user-select:none;display:inline-flex;line-height:1;flex:none';
+    let popup = null;
+    const close = () => { if (popup) { popup.remove(); popup = null; } a.innerHTML = ICON_DOWNLOAD; };
+    a.addEventListener('click', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (popup) { close(); return; }
+      a.innerHTML = ICON_LOADING;
+      try {
+        const videos = await fetchRmsCaptureVideos(courseId, captureCode);
+        a.innerHTML = ICON_DOWNLOAD;
+        if (!videos.length) throw new Error('没有可下载视频');
+        popup = buildRmsTrackPopup(videos, close);
+        document.body.appendChild(popup);
+        const r = a.getBoundingClientRect();
+        const pr = popup.getBoundingClientRect();
+        let left = r.right - pr.width;
+        if (left < 8) left = 8;
+        let top = r.bottom + 4;
+        if (top + pr.height > window.innerHeight - 8) top = r.top - pr.height - 4; // 空间不够则上翻
+        popup.style.left = `${Math.round(left)}px`;
+        popup.style.top = `${Math.round(Math.max(8, top))}px`;
+        const onDoc = (ev) => {
+          if (popup && !popup.contains(ev.target) && ev.target !== a) {
+            close();
+            document.removeEventListener('click', onDoc, true);
+          }
+        };
+        document.addEventListener('click', onDoc, true);
+      } catch (err) {
+        a.innerHTML = ICON_FAIL;
+        a.setAttribute('title', `加载失败：${err.message}`);
+        console.warn(TAG, 'RMS capture 加载失败', captureCode, err);
+      }
+    });
+    return a;
+  }
+  function makeRmsRow(courseId, s, item) {
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:7px 6px;border-bottom:1px solid #f2f5f9';
+    row.appendChild(makeVideoCheckbox(item.key, item));
+    const info = document.createElement('div');
+    info.style.cssText = 'flex:1;line-height:1.35;min-width:0';
+    const room = s.classroom?.name ? `<span style="color:#999;font-size:11px"> · ${s.classroom.name}</span>` : '';
+    info.innerHTML = `<div>${rmsFmtTime(s.start_time, s.end_time)}${room}</div>`;
+    row.appendChild(info);
+    row.appendChild(makeRmsCaptureButton(courseId, s.capture_code));
+    return row;
+  }
+
+  function clearRmsPanel() {
+    if (rmsPanel && rmsPanel.root) rmsPanel.root.remove();
+    rmsPanel = null;
+  }
+  function ensureRmsPanel() {
+    if (rmsPanel && rmsPanel.root && document.body.contains(rmsPanel.root)) return rmsPanel;
+    const root = document.createElement('div');
+    root.id = RMS_PANEL_ID;
+    root.style.cssText = 'position:fixed;right:20px;bottom:20px;z-index:2147483646;width:340px;max-width:calc(100vw - 40px);max-height:70vh;display:flex;flex-direction:column;background:#fff;border:1px solid #c8e0ff;border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,0.18);font-family:system-ui,-apple-system,sans-serif;font-size:13px;color:#333';
+    const header = document.createElement('div');
+    header.style.cssText = 'display:flex;align-items:center;gap:6px;padding:10px 12px;border-bottom:1px solid #eef2f7;cursor:pointer;user-select:none';
+    const titleEl = document.createElement('div');
+    titleEl.style.cssText = 'font-weight:600;flex:1;display:flex;align-items:center;gap:6px';
+    titleEl.innerHTML = `${ICON_DOWNLOAD}<span>下载课程回放</span>`;
+    const countEl = document.createElement('span');
+    countEl.style.cssText = 'color:#666;font-weight:400;font-size:12px';
+    const toggle = document.createElement('span');
+    toggle.textContent = '▾';
+    toggle.style.cssText = 'color:#888;width:14px;text-align:center';
+    header.append(titleEl, countEl, toggle);
+    const body = document.createElement('div');
+    body.style.cssText = 'overflow:auto;padding:4px 8px 8px;flex:1 1 auto;min-height:0';
+    let collapsed = false;
+    header.addEventListener('click', () => {
+      collapsed = !collapsed;
+      body.style.display = collapsed ? 'none' : 'block';
+      toggle.textContent = collapsed ? '▸' : '▾';
+    });
+    root.append(header, body);
+    document.body.appendChild(root);
+    rmsPanel = { root, body, countEl };
+    return rmsPanel;
+  }
+  async function processRmsCourse(courseId) {
+    const panel = ensureRmsPanel();
+    panel.body.innerHTML = `<div style="padding:10px;color:#2c84e6">${ICON_LOADING} 正在加载次课列表…</div>`;
+    let schedules;
+    try {
+      schedules = await fetchRmsSchedules(courseId);
+    } catch (err) {
+      console.warn(TAG, 'RMS schedules 加载失败', err);
+      panel.body.innerHTML = `<div style="padding:10px;color:#900">加载失败：${err.message}</div>`;
+      return;
+    }
+    const items = schedules
+      .filter((s) => s.capture_code && (s.status === 'FINISHED' || s.first_replay_created_at))
+      .sort((a, b) => new Date(a.start_time) - new Date(b.start_time));
+    panel.countEl.textContent = `· 共 ${items.length} 节`;
+    if (!items.length) {
+      panel.body.innerHTML = '<div style="padding:10px;color:#666">暂无可下载的回放</div>';
+      return;
+    }
+    panel.body.innerHTML = '';
+    const allItems = [];
+    let lastWeek = null;
+    for (const s of items) {
+      if (s.week !== lastWeek) {
+        lastWeek = s.week;
+        const wk = document.createElement('div');
+        wk.textContent = `第${s.week}周`;
+        wk.style.cssText = 'margin:8px 4px 2px;color:#888;font-size:12px;font-weight:600';
+        panel.body.appendChild(wk);
+      }
+      const item = {
+        key: s.capture_code,
+        label: `第${s.week}周 ${rmsFmtTime(s.start_time, s.end_time)}`,
+        load: () => fetchRmsCaptureVideos(courseId, s.capture_code),
+      };
+      allItems.push(item);
+      panel.body.appendChild(makeRmsRow(courseId, s, item));
+    }
+    mountVideoControls(panel.root, () => allItems); // 面板底部：路数开关 + 全选/清空/下载选中
+    console.log(TAG, `RMS 课程 ${courseId} 列出 ${items.length} 节回放`);
+  }
+  async function runRmsByRoute() {
+    const courseId = detectRmsCourseId();
+    const sig = courseId || 'none';
+    if (sig === rmsCurrentSig) return;
+    rmsCurrentSig = sig;
+    clearRmsPanel();
+    resetVideoSelection(); // 换课/离开时清空批量选择
+    if (!courseId) return;
+    await processRmsCourse(courseId);
+  }
+  function safeRunRms() {
+    Promise.resolve().then(runRmsByRoute).catch((err) => console.warn(TAG, 'RMS run 异常', err));
   }
 
   // ===== Lesson 主流程（按路由分发；附件流程由 attachment observer 独立处理）=====
@@ -690,19 +1114,25 @@
       return ret;
     };
   });
-  window.addEventListener(LOCATION_EVENT, safeRunLesson);
-  window.addEventListener('hashchange', safeRunLesson);
-  window.addEventListener('popstate', safeRunLesson);
+  // 按 host 分流：RMS 只跑直录播面板；LMS 跑附件 + lesson 流程。
+  const ON_RMS = location.hostname === RMS_HOST;
+  function safeRun() {
+    if (ON_RMS) safeRunRms();
+    else safeRunLesson();
+  }
+  window.addEventListener(LOCATION_EVENT, safeRun);
+  window.addEventListener('hashchange', safeRun);
+  window.addEventListener('popstate', safeRun);
 
   // ===== 启动 =====
-  // 附件 observer：永远挂着，DOM 变化时自动扫并注入（idempotent）。
-  // Lesson 流程：按路由触发一次，路由变化再触发。
-  startAttachmentObserver();
+  // LMS：附件 observer 永远挂着（idempotent），lesson 按路由触发。
+  // RMS：仅按路由建/拆直录播面板。
+  if (!ON_RMS) startAttachmentObserver();
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', safeRunLesson);
+    document.addEventListener('DOMContentLoaded', safeRun);
   } else {
-    safeRunLesson();
+    safeRun();
   }
 
-  console.log(TAG, 'content script loaded (v0.4 批量勾选下载)');
+  console.log(TAG, `content script loaded (v1.0 ${ON_RMS ? '直录播 RMS 回放（含批量）' : 'LMS 附件+回放（含批量）'})`);
 })();
